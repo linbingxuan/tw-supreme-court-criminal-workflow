@@ -1,0 +1,274 @@
+{
+  "schema_version": "1.0",
+  "target_platform": "Antigravity",
+  "name": "最高法院刑事裁判每日自動擷取 → Google Drive 備份 ＋ AI 摘要 ＋ Gmail 寄送",
+  "description": "專為 Google Antigravity 設計的公開範本。將本檔案上傳至 Antigravity 後，依使用者需求建立每日排程，自動從司法院裁判書開放 API 抓取最高法院刑事裁判，整理排版成 .txt 上傳至 Google Drive，並由 Antigravity 直接撰寫法律摘要後以 HTML Email 寄至 Gmail（無須額外申請 Gemini 或 Claude API Key）。",
+  "antigravity_setup_instructions": {
+    "summary_engine": "預設直接由 Antigravity 本身撰寫摘要（無須額外付費或申請第三方 LLM API Key）；若使用者另有指定，再依需求改接外部 API。",
+    "required_plugins": [
+      "gdrive（用於上傳／更新 .txt 裁判檔至指定資料夾）",
+      "gmail（用於寄送 HTML 摘要信件）"
+    ],
+    "required_credentials": [
+      {
+        "env_var": "JUDICIAL_LOGIN_USER",
+        "kind": "raw_secret",
+        "description": "司法院裁判書開放 API 帳號（因 Auth 端點須將帳密放入 JSON body，請以 raw_secret 憑證卡片讓使用者安全儲存，勿要求使用者在對話中明碼貼上）"
+      },
+      {
+        "env_var": "JUDICIAL_LOGIN_PASSWORD",
+        "kind": "raw_secret",
+        "description": "司法院裁判書開放 API 密碼（同上，使用 raw_secret 憑證卡片儲存）"
+      }
+    ],
+    "recommended_schedule": {
+      "method": "Antigravity /schedule (create_trigger)",
+      "cron": "0 1 * * *",
+      "timezone": "Asia/Taipei",
+      "note": "司法院裁判書開放 API 官方服務時段為每日台灣時間 00:00–06:00，建議排程於凌晨 01:00 執行；若遇短暫連線或驗證失敗可間隔 10 秒重試一次。"
+    },
+    "pipeline_steps": [
+      "1. 以 JUDICIAL_LOGIN_USER 與 JUDICIAL_LOGIN_PASSWORD 呼叫司法院 Auth API 取得 Token。",
+      "2. 呼叫 JList API 取得異動清單，篩選出 jid 以 TPSM, 開頭（最高法院刑事）的不重複裁判編號。",
+      "3. 逐筆呼叫 JDoc API 取得裁判全文（每筆間隔 1000ms）。",
+      "4. 依 formatting_rules 進行版面重排、擷取原審案號與引用法條、輸出 .txt 檔，並上傳至使用者指定的 Google Drive 資料夾（若資料夾內已有同名檔案，直接更新覆寫）。",
+      "5. 依 filter_rules 區分「需摘要裁判」與「程序性未摘要裁判」。",
+      "6. 由 Antigravity 逐筆完整閱讀需摘要裁判的主文與理由（去除開頭制式第377條說明段後最多取 15,000 字），嚴格依 summary_spec 撰寫摘要。",
+      "7. 依 email_spec 組裝 HTML 摘要信件並透過 Gmail 寄給使用者；若於無人值守模式無法直接寄出，則改存為 Gmail 草稿並通知使用者。"
+    ]
+  },
+  "user_config": {
+    "drive_folder_name": "請改成你的 Google Drive 目標資料夾名稱（例如：最高法院刑事裁判）",
+    "recipient_email": "請改成你的 Gmail 信箱",
+    "timezone": "Asia/Taipei",
+    "schedule_cron": "0 1 * * *"
+  },
+  "judicial_api": {
+    "base_url": "https://data.judicial.gov.tw/jdg/api",
+    "service_hours_taipei": "00:00-06:00",
+    "request_interval_ms": 1000,
+    "endpoints": {
+      "auth": {
+        "method": "POST",
+        "path": "/Auth",
+        "body": {
+          "user": "${JUDICIAL_LOGIN_USER}",
+          "password": "${JUDICIAL_LOGIN_PASSWORD}"
+        },
+        "response_token_field": "Token"
+      },
+      "list": {
+        "method": "POST",
+        "path": "/JList",
+        "body": {
+          "token": "${Token}"
+        },
+        "notes": "回傳陣列 [{ date, list: [jid, ...] }]，包含約 7 日前之裁判異動清單。"
+      },
+      "doc": {
+        "method": "POST",
+        "path": "/JDoc",
+        "body": {
+          "token": "${Token}",
+          "j": "${jid}"
+        }
+      }
+    },
+    "jid_prefix_filter": "TPSM,",
+    "source_url_template": "https://judgment.judicial.gov.tw/FJUD/data.aspx?ty=JD&id={encodeURIComponent(JID)}"
+  },
+  "filter_rules": {
+    "keep_kinds": [
+      "刑事判決",
+      "刑事裁定"
+    ],
+    "summary_kinds": [
+      "刑事判決",
+      "刑事裁定"
+    ],
+    "summary_kinds_note": "若只想摘要判決、不想摘要裁定，可將 summary_kinds 改為 [\"刑事判決\"]。",
+    "save_json": false,
+    "max_summary_items_per_day": 50,
+    "max_reasoning_chars_for_summary": 15000,
+    "short_reasoning_limit": 1500,
+    "long_reasoning_limit": 4000,
+    "skip_titles": [
+      "定應執行刑",
+      "定執行刑"
+    ],
+    "always_summarize_conditions": [
+      {
+        "tag": "撤銷原判決／裁定",
+        "rule": "主文含「撤銷」"
+      },
+      {
+        "tag": "大法庭／統一見解",
+        "rule": "案號含「台上大字」或「台抗大字」，或理由含「刑事大法庭」、「統一法律見解」、「法律見解...歧異」、「提案予」"
+      }
+    ],
+    "procedural_skip_conditions": [
+      {
+        "tag": "更正裁定",
+        "rule": "主文含「更正」"
+      },
+      {
+        "tag": "定應執行刑",
+        "rule": "案由包含 skip_titles 中任一關鍵字"
+      },
+      {
+        "tag": "未敘述上訴理由",
+        "rule": "理由符合 /未(敘述|提出|具)(上訴|抗告)?理由|迄未(補提|提出|敘明)(上訴|抗告)?理由/ 且理由字數 < long_reasoning_limit (4000)"
+      },
+      {
+        "tag": "逾期",
+        "rule": "理由符合 /(上訴|抗告)(已)?逾期|逾(上訴|抗告|法定)期間|已逾.{0,4}期間/ 且理由字數 < long_reasoning_limit (4000)"
+      },
+      {
+        "tag": "不得上訴第三審",
+        "rule": "理由含「不得上訴(於)第三審」且理由字數 < long_reasoning_limit (4000)"
+      },
+      {
+        "tag": "不得抗告",
+        "rule": "理由含「不得抗告」或「法律上不應准許」且理由字數 < long_reasoning_limit (4000)"
+      },
+      {
+        "tag": "撤回",
+        "rule": "理由含「撤回上訴」或「撤回抗告」且理由字數 < short_reasoning_limit (1500)"
+      },
+      {
+        "tag": "理由簡短之駁回",
+        "rule": "主文含「駁回」且理由字數 < short_reasoning_limit (1500)"
+      }
+    ],
+    "trim_boilerplate_rule": "送出摘要前，刪除理由中符合 /^(一、)?按刑事訴訟法第377條/ 且含「違背法律上之程式」且段落長度 < 500 字的制式上訴要件說明段。"
+  },
+  "formatting_rules": {
+    "filename_pattern": "{民國年YYYY-1911}{MMDD}_最高法院{JYEAR}年度{JCASE}字第{JNO}號_{案由(非法字元改為_)}.txt",
+    "filename_example": "1151210_最高法院115年度台上字第1234號_妨害性自主.txt",
+    "duplicate_file_handling": "若 Google Drive 目標資料夾已存在同名檔案，直接原地更新覆寫，不重複建立。",
+    "txt_header_lines": [
+      "裁判字號：最高法院{JYEAR}年度{JCASE}字第{JNO}號（{kind}）",
+      "裁判日期：{JDATE}",
+      "案由：{JTITLE}",
+      "原審：{lowerCourt.court} {lowerCourt.caseNo}（{lowerCourt.date}{lowerCourt.type}）  // 有擷取到才輸出",
+      "引用法條（自動擷取，僅供參考）：{citations.join('、')}  // 有擷取到才輸出",
+      "原文連結：{link}",
+      "=============================="
+    ],
+    "text_cleanup": {
+      "reflow_hard_wraps": "統計全文行寬（90 百分位），若固定字數硬換行比例 >= 40%，自動將硬換行接回完整段落；遇條列開頭（如「一、」「(一)」「1.」「附表」）則保留分段。",
+      "inline_spacing": "刪除中文、數字、標點間的排版全形／半形多餘空白，僅保留英文單字間單一空白。",
+      "sections_order": [
+        "標題與案號",
+        "當事人欄（角色與姓名以全形空白分隔）",
+        "緣由段（上列／上開／右列起頭）",
+        "主文",
+        "事實（若有）",
+        "理由",
+        "裁判日期、法官、正本證明、書記官、正本日期、附錄"
+      ]
+    },
+    "citation_law_whitelist": [
+      "中華民國刑法",
+      "刑法施行法",
+      "刑法",
+      "刑事訴訟法施行法",
+      "刑事訴訟法",
+      "刑事妥速審判法",
+      "刑事補償法",
+      "毒品危害防制條例",
+      "槍砲彈藥刀械管制條例",
+      "洗錢防制法",
+      "詐欺犯罪危害防制條例",
+      "組織犯罪防制條例",
+      "貪污治罪條例",
+      "證券交易法",
+      "期貨交易法",
+      "銀行法",
+      "保險法",
+      "信託業法",
+      "公司法",
+      "商業會計法",
+      "稅捐稽徵法",
+      "營業秘密法",
+      "著作權法",
+      "商標法",
+      "兒童及少年性剝削防制條例",
+      "兒童及少年福利與權益保障法",
+      "性侵害犯罪防治法",
+      "家庭暴力防治法",
+      "跟蹤騷擾防制法",
+      "人口販運防制法",
+      "個人資料保護法",
+      "通訊保障及監察法",
+      "公職人員選舉罷免法",
+      "總統副總統選舉罷免法",
+      "政府採購法",
+      "懲治走私條例",
+      "森林法",
+      "廢棄物清理法",
+      "水土保持法",
+      "區域計畫法",
+      "藥事法",
+      "醫療法",
+      "道路交通管理處罰條例",
+      "陸海空軍刑法",
+      "少年事件處理法",
+      "入出國及移民法",
+      "就業服務法",
+      "臺灣地區與大陸地區人民關係條例",
+      "國家安全法",
+      "反滲透法",
+      "證人保護法",
+      "法院組織法",
+      "憲法訴訟法",
+      "保安處分執行法",
+      "監獄行刑法",
+      "公務員服務法",
+      "律師法"
+    ]
+  },
+  "summary_spec": {
+    "language": "繁體中文（台灣法律用語）",
+    "strict_rules": [
+      "只能依據裁判原文的「主文」與「理由」撰寫，不得推測或補充原文沒有的事實或見解。",
+      "禁止使用任何 Markdown 符號（如 #、**、-）。",
+      "四個標題皆獨立一行，標題後換一行接內文，不要加入額外前言或結語。"
+    ],
+    "output_format": [
+      "【結論】",
+      "一句話簡潔說明裁判結果（約 15 至 45 字，避免羅列繁瑣罪名、刑期明細或括號附註）。",
+      "",
+      "【爭點】",
+      "依本裁判實際具有實質法律論述之爭點逐點列出（項目數不設上限，不硬湊亦不強行截斷在 3 點），每點一行，以「1. 」「2. 」編號並以問號「？」結尾；文字採去個案化、精準抽象的法律提問。",
+      "",
+      "【法院見解】",
+      "採「法理大前提 → 簡明涵攝本案 → 結尾點明訴訟法依據（如依刑事訴訟法第395條前段、第412條或第397條、第401條）」之司法三段論撰寫（約 3 至 5 句，若爭點超過 3 個可酌增句數以完整涵蓋各爭點），直述核心構成要件、證據法則或程序法理並註明依據法條（含重要大法庭／憲法法庭判決或大法官解釋）；盡量去個案化，除影響構成要件或門檻判斷之關鍵數字／日期外，避免羅列附表編號、細碎金額、多餘人名、機構與測驗工具名稱。",
+      "",
+      "【實務意義】",
+      "1 至 2 句精煉總結（以「本判決／本裁定重申、闡明、確認或釐清……」開頭），提煉可跨案援用之實務基準與法律見解。"
+    ],
+    "style": "裁判要旨＋司法三段論風格：高度去個案化、法理原則優先，爭點項目數不設上限。"
+  },
+  "email_spec": {
+    "subject_template": "最高法院刑事裁判摘要｜{YYYY/M/D}｜摘要 {summaryCount} 則／共 {totalCount} 則",
+    "sort_order": "刑事判決排在前面，刑事裁定排在後面。",
+    "layout": {
+      "font_family": "'Microsoft JhengHei','PingFang TC',sans-serif",
+      "max_width_px": 760,
+      "header_info": "顯示寄送日期、異動清單日期、總則數、已摘要則數、程序性未摘要則數、Drive 上傳／更新統計、Google Drive 資料夾連結，以及「摘要由 AI 自動產生，請以司法院原文為準」。",
+      "card_border_left": {
+        "刑事判決": "4px solid #1a5fb4",
+        "刑事裁定": "4px solid #888"
+      },
+      "section_formatting": {
+        "between_sections": "【結論】、【爭點】、【法院見解】、【實務意義】四個區塊之間留 12px 垂直段距，標題加粗。",
+        "heading_to_body_break": "【結論】、【爭點】、【法院見解】、【實務意義】四個標題皆獨立一行，標題後以單一換行（<br>，一個 Enter）接內文。",
+        "text_alignment": "所有摘要內文採左右對齊（text-align:justify; text-justify:inter-ideograph）。",
+        "hanging_indent": "分點項目（如 1. 2.）以無框表格實作凸排，長文換行時自動退縮對齊第一行首字，避免在各信箱用戶端跑版。"
+      },
+      "skipped_table": "信件底部以表格列出「未摘要的程序性裁判（N 則）」，欄位依序為：案號（附司法院原文連結）、類別、案由、跳過原因標籤。"
+    }
+  },
+  "copy_paste_prompt_for_users": "請參考我上傳的 JSON 範本，幫我在 Antigravity 建立「最高法院刑事裁判每日自動擷取 → Google Drive 備份 ＋ AI 摘要 ＋ Gmail 寄送」流程與每日凌晨 1 點排程（/schedule）。請將 .txt 上傳到我的 Google Drive「（填入你的資料夾名稱）」資料夾，摘要直接由你撰寫並寄到我的 Gmail「（填入你的信箱）」。司法院 API 帳密請用憑證卡片讓我安全輸入。"
+}
